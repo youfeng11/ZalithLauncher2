@@ -74,6 +74,7 @@ import com.movtery.zalithlauncher.utils.network.isUsingMobileData
 import com.movtery.zalithlauncher.viewmodel.EventViewModel
 import com.movtery.zalithlauncher.viewmodel.sendKeepScreen
 import io.ktor.client.plugins.HttpRequestTimeoutException
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -122,32 +123,40 @@ private class GameDownloadViewModel: ViewModel() {
         onStop: () -> Unit = {},
     ) {
         installOperation = GameInstallOperation.Install
-        installer = GameInstaller(context, info, viewModelScope).also {
-            it.installGame(
-                onInstalled = { version ->
-                    installer = null
+        val currentInstaller = GameInstaller(context, info, viewModelScope)
+        installer = currentInstaller
+        onStart()
+
+        // 安装回调来自 IO 线程。重名或取消后，即使再收到完成通知也不能切换到成功状态。
+        fun finish(update: () -> Unit) {
+            viewModelScope.launch {
+                if (installer !== currentInstaller) return@launch
+                installer = null
+                update()
+                onStop()
+            }
+        }
+
+        currentInstaller.installGame(
+            onInstalled = { version ->
+                finish {
                     VersionsManager.refresh("[DownloadGame] GameInstaller.onInstalled", version)
                     installOperation = GameInstallOperation.Success
-                    refreshVersionNameCheck()
-                    onStop()
-                },
-                onError = { th ->
-                    installer = null
+                }
+            },
+            onError = { th ->
+                finish {
                     installOperation = GameInstallOperation.Error(th)
                     refreshVersionNameCheck()
-                    onStop()
-                },
-                onGameAlreadyInstalled = {
-                    //很有可能发生在刚安装完成，再次点击安装按钮时
-                    //重置状态，避免无法发起新的安装的问题
-                    installOperation = GameInstallOperation.None
-                    //保险起见，再次刷新版本名称错误检查
-                    refreshVersionNameCheck()
-                    onStop()
                 }
-            )
-        }
-        onStart()
+            },
+            onGameAlreadyInstalled = {
+                finish {
+                    installOperation = GameInstallOperation.None
+                    refreshVersionNameCheck()
+                }
+            }
+        )
     }
 
     fun cancel() {
@@ -191,8 +200,18 @@ fun DownloadGameScreen(
         onCurrentKeyChange(stackTopKey)
     }
 
+    val installOperation = viewModel.installOperation
+    LaunchedEffect(installOperation) {
+        if (installOperation == GameInstallOperation.Success &&
+            backStack.lastOrNull() is NormalNavKey.DownloadGame.Addons &&
+            backStack.getOrNull(backStack.lastIndex - 1) == NormalNavKey.DownloadGame.SelectGameVersion
+        ) {
+            onBack(backStack)
+        }
+    }
+
     GameInstallOperation(
-        gameInstallOperation = viewModel.installOperation,
+        gameInstallOperation = installOperation,
         updateOperation = { viewModel.installOperation = it },
         installer = viewModel.installer,
         onInstall = { info ->
